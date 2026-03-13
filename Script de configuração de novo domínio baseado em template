@@ -1,0 +1,156 @@
+#!/bin/bash
+# =============================================================
+#  Script de configuração de novo domínio baseado em template
+#  Uso: sudo bash setup-dominio.sh <dominio> <dominio-template>
+#
+#  Exemplo:
+#    sudo bash setup-dominio.sh gokhaya.com apoiamoz-netkanema
+# =============================================================
+
+set -e
+
+# ── Argumentos ou valores por defeito ────────────────────────
+DOMAIN="${1:-gokhaya.com}"
+TEMPLATE="${2:-apoiamoz-netkanema}"
+
+WWW_ROOT="/var/www/${DOMAIN%%.*}"   # ex: /var/www/gokhaya
+NGINX_AVAILABLE="/etc/nginx/sites-available"
+NGINX_ENABLED="/etc/nginx/sites-enabled"
+SOURCE_CONFIG="$NGINX_AVAILABLE/$TEMPLATE"
+NEW_CONFIG="$NGINX_AVAILABLE/$DOMAIN"
+
+echo "============================================="
+echo "  Novo domínio : $DOMAIN"
+echo "  Template     : $SOURCE_CONFIG"
+echo "  Web root     : $WWW_ROOT"
+echo "============================================="
+
+# ── 1. Verificar ficheiro de origem ──────────────────────────
+if [ ! -f "$SOURCE_CONFIG" ]; then
+    echo "[ERRO] Template não encontrado: $SOURCE_CONFIG"
+    exit 1
+fi
+echo "[OK] Template encontrado."
+
+# ── 2. Detectar domínio do template ──────────────────────────
+OLD_DOMAIN=$(grep -oP '(?<=server_name\s)[^;]+' "$SOURCE_CONFIG" \
+             | tr ' ' '\n' | grep '\.' | grep -v '^www\.' | head -1)
+
+if [ -z "$OLD_DOMAIN" ]; then
+    echo "[ERRO] Não foi possível detectar o domínio no template."
+    exit 1
+fi
+echo "[OK] Domínio original detectado: $OLD_DOMAIN"
+
+# ── 3. Copiar e substituir domínio ───────────────────────────
+echo "[...] A copiar configuração..."
+cp "$SOURCE_CONFIG" "$NEW_CONFIG"
+
+# Substituir domínio base (ex: apoiamoz.netkanema.co.mz → gokhaya.com)
+# Usar apenas o domínio simples na substituição para evitar duplicados
+sed -i "s|$OLD_DOMAIN|$DOMAIN|g" "$NEW_CONFIG"
+
+# Corrigir server_name para incluir www. correctamente
+sed -i "s|server_name $DOMAIN;|server_name $DOMAIN www.$DOMAIN;|g" "$NEW_CONFIG"
+
+# Actualizar root
+sed -i "s|root .*webroot.*;|root $WWW_ROOT;|g" "$NEW_CONFIG"
+sed -i "s|root /var/www/[^;]*;|root $WWW_ROOT;|g" "$NEW_CONFIG"
+
+# ── 4. Corrigir condições if ($host) ─────────────────────────
+# O sed pode gerar condições inválidas como:
+#   if ($host = gokhaya.com www.gokhaya.com)   ← INVÁLIDO
+# Corrigir para forma válida com um único valor:
+sed -i "s|if (\$host = www\.$DOMAIN www\.$DOMAIN)|if (\$host = www.$DOMAIN)|g" "$NEW_CONFIG"
+sed -i "s|if (\$host = $DOMAIN www\.$DOMAIN)|if (\$host = $DOMAIN)|g"           "$NEW_CONFIG"
+sed -i "s|if (\$host = www\.$DOMAIN $DOMAIN)|if (\$host = www.$DOMAIN)|g"       "$NEW_CONFIG"
+
+# Remover referências a certificados SSL do domínio antigo (serão refeitas pelo certbot)
+sed -i "s|ssl_certificate .*$OLD_DOMAIN.*|# ssl_certificate (configurar com: certbot --nginx -d $DOMAIN)|g" "$NEW_CONFIG"
+sed -i "s|ssl_certificate_key .*$OLD_DOMAIN.*|# ssl_certificate_key (configurar com: certbot --nginx -d $DOMAIN)|g" "$NEW_CONFIG"
+
+echo "[OK] Configuração criada: $NEW_CONFIG"
+
+# ── 5. Criar pasta e index.html ───────────────────────────────
+echo "[...] A criar web root e index.html..."
+mkdir -p "$WWW_ROOT"
+
+cat > "$WWW_ROOT/index.html" <<EOF
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>$DOMAIN</title>
+    <style>
+        body {
+            margin: 0;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: #0f172a;
+            font-family: sans-serif;
+            color: #f1f5f9;
+        }
+        h2 { font-size: 2.5rem; letter-spacing: 2px; text-align: center; }
+    </style>
+</head>
+<body>
+    <h2>Esta a funcionar 🚀</h2>
+</body>
+</html>
+EOF
+
+chown -R www-data:www-data "$WWW_ROOT"
+chmod -R 755 "$WWW_ROOT"
+echo "[OK] Web root criado com permissões correctas."
+
+# ── 6. Activar site ───────────────────────────────────────────
+if [ ! -L "$NGINX_ENABLED/$DOMAIN" ]; then
+    ln -s "$NEW_CONFIG" "$NGINX_ENABLED/$DOMAIN"
+    echo "[OK] Site activado em sites-enabled."
+else
+    echo "[INFO] Symlink já existe."
+fi
+
+# ── 7. Testar e recarregar Nginx ──────────────────────────────
+echo "[...] A testar configuração Nginx..."
+if nginx -t 2>&1; then
+    systemctl reload nginx
+    echo "[OK] Nginx recarregado com sucesso."
+else
+    echo ""
+    echo "[ERRO] A config tem erros. A mostrar detalhes..."
+    nginx -t 2>&1 | grep -oP ':\d+' | head -1 | tr -d ':' | xargs -I{} \
+        bash -c 'L={}; sed -n "$((L-3)),$((L+3))p" '"$NEW_CONFIG"
+    echo ""
+    echo "  Edita manualmente: sudo nano $NEW_CONFIG"
+    exit 1
+fi
+
+# ── 8. Instruções finais ──────────────────────────────────────
+SERVER_IP=$(curl -s ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+
+echo ""
+echo "============================================="
+echo "  PRÓXIMOS PASSOS"
+echo "============================================="
+echo ""
+echo "  1. Apontar DNS do domínio para este servidor:"
+echo "     Tipo A  →  $DOMAIN      →  $SERVER_IP"
+echo "     Tipo A  →  www.$DOMAIN  →  $SERVER_IP"
+echo ""
+echo "  2. Aguardar propagação DNS (5 min a 48h)."
+echo "     Verificar em: https://dnschecker.org/#A/$DOMAIN"
+echo "     Ou localmente: dig $DOMAIN +short"
+echo ""
+echo "  3. Após propagação, instalar SSL gratuito:"
+echo "     certbot --nginx -d $DOMAIN -d www.$DOMAIN"
+echo ""
+echo "  4. Renovação automática (verificar):"
+echo "     certbot renew --dry-run"
+echo ""
+echo "============================================="
+echo "  $DOMAIN configurado e pronto!"
+echo "============================================="
